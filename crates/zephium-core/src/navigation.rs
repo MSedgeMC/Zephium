@@ -76,7 +76,7 @@ fn classify_input(s: &str) -> InputKind {
         return InputKind::Rejected;
     }
     if looks_like_host(s) || bare_host_with_port(s) {
-        return Url::parse(&format!("https://{s}"))
+        return Url::parse(&format!("{}://{s}", bare_scheme(s)))
             .ok()
             .filter(is_allowed)
             .map_or(InputKind::Rejected, InputKind::Direct);
@@ -490,6 +490,35 @@ pub fn extension_document_id(url: &Url) -> Option<&str> {
         .then_some(id)
 }
 
+/// The scheme a bare host is read at. Loopback names and addresses usually
+/// name a server on this machine, which speaks plain HTTP; every other host
+/// keeps the HTTPS default.
+fn bare_scheme(value: &str) -> &str {
+    let Ok(url) = Url::parse(&format!("http://{value}")) else {
+        return "https";
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if host == "localhost" || host.ends_with(".localhost") {
+                "http"
+            } else {
+                "https"
+            }
+        }
+        Some(url::Host::Ipv4(address)) if address.is_loopback() => "http",
+        Some(url::Host::Ipv6(address))
+            if address.is_loopback()
+                || address
+                    .to_ipv4_mapped()
+                    .is_some_and(|address| address.is_loopback()) =>
+        {
+            "http"
+        }
+        _ => "https",
+    }
+}
+
 fn looks_like_host(s: &str) -> bool {
     if s.contains(char::is_whitespace) {
         return false;
@@ -657,7 +686,7 @@ mod tests {
     #[test]
     fn bracketed_ipv6_input_is_a_web_address_not_a_search() {
         for (input, expected) in [
-            ("[::1]:7474/path", "https://[::1]:7474/path"),
+            ("[::1]:7474/path", "http://[::1]:7474/path"),
             ("[2001:db8::1]", "https://[2001:db8::1]/"),
         ] {
             assert!(!super::is_query(input));
@@ -761,6 +790,50 @@ mod tests {
 
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn bare_loopback_hosts_default_to_http() {
+        for (input, expected) in [
+            ("localhost", "http://localhost/"),
+            ("localhost:8080", "http://localhost:8080/"),
+            ("LOCALHOST:8080", "http://localhost:8080/"),
+            ("localhost.", "http://localhost./"),
+            ("localhost/index.html", "http://localhost/index.html"),
+            (
+                "app.localhost:3000/path?q=1#frag",
+                "http://app.localhost:3000/path?q=1#frag",
+            ),
+            ("127.0.0.1", "http://127.0.0.1/"),
+            ("127.0.0.1:9000", "http://127.0.0.1:9000/"),
+            ("127.255.255.254/path", "http://127.255.255.254/path"),
+            ("[::1]", "http://[::1]/"),
+            ("[::1]:7474/x?y=1#z", "http://[::1]:7474/x?y=1#z"),
+        ] {
+            assert_eq!(classify(input).unwrap().as_str(), expected, "{input}");
+        }
+        for (input, scheme) in [
+            ("[::ffff:127.0.0.1]:8080", "http"),
+            ("example.com", "https"),
+            ("localhost.example.com", "https"),
+            ("notlocalhost:8080", "https"),
+            ("127.0.0.1.example.com", "https"),
+            ("[::2]", "https"),
+            ("192.168.1.10:8080", "https"),
+        ] {
+            assert_eq!(classify(input).unwrap().scheme(), scheme, "{input}");
+        }
+        // An explicit scheme is kept exactly as typed, and bare input with
+        // credentials is still refused rather than sent anywhere.
+        assert_eq!(
+            classify("https://localhost:8080/x").unwrap().as_str(),
+            "https://localhost:8080/x"
+        );
+        assert_eq!(
+            classify("http://example.com/").unwrap().as_str(),
+            "http://example.com/"
+        );
+        assert!(classify("user:pass@localhost:8080").is_none());
+    }
 
     #[test]
     fn bare_host_gets_https() {
